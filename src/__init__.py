@@ -1,7 +1,7 @@
 # Simulator for the Sabatier reaction. Currently one stage only.
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 import matplotlib.pyplot as plt
@@ -84,7 +84,15 @@ def init_conditions(
     )
 
 
-def simulate_one_round(state: State, history: History) -> State:
+def simulate_one_round(
+    state: State,
+    history: History,
+    is_heating: bool,
+    cooling_target_t: Optional[float] = None,
+) -> State:
+    if not is_heating:
+        assert cooling_target_t is not None
+
     delta_h = -165000  # J/mol
     k_std = 10**23
     t_standard = 298
@@ -99,29 +107,38 @@ def simulate_one_round(state: State, history: History) -> State:
         29.44  # https://webbook.nist.gov/cgi/cbook.cgi?ID=C1333740&Type=JANAFG&Plot=on
     )
 
-    n = state.n
-    t = state.t
     volume = state.volume
 
+    result = State(
+        n=replace(state.n),
+        t=state.t,
+        volume=volume,
+    )
     i = 0
     while True:
         i += 1
-        history.t.append(t)
-        history.co2.append(n.co2)
-        history.h2.append(n.h2)
-        history.ch4.append(n.ch4)
-        history.h2o.append(n.h2o)
-        k = calculate_k(k_std, delta_h, t, t_standard)
+        history.t.append(result.t)
+        history.co2.append(result.n.co2)
+        history.h2.append(result.n.h2)
+        history.ch4.append(result.n.ch4)
+        history.h2o.append(result.n.h2o)
+        k = calculate_k(k_std, delta_h, result.t, t_standard)
         history.k.append(math.log10(k))
-        pp = calculate_pp(n, state.volume, t)
+        pp = calculate_pp(result.n, result.volume, result.t)
         assert pp.units == "Pa"
         q = calculate_q(pp.co2, pp.h2, pp.ch4, pp.h2o)
         history.q.append(math.log10(q) if q > 0 else None)
         history.pressure.append(pp.co2 + pp.h2 + pp.ch4 + pp.h2o)
 
+        skip_reaction = False
         if q > k:  # equilibrium exceeded
-            break
-        elif t > 973:
+            if is_heating:
+                break
+            else:
+                # We're cooling, so we want to keep going. Don't step the
+                # reaction forward, but do cool the mixture in this round.
+                skip_reaction = True
+        elif is_heating and result.t > 973:
             # From Claude:
             # Sabatier reactors typically use stainless steel for the reactor
             # body and tubing, with 316/316L stainless being common for
@@ -134,34 +151,49 @@ def simulate_one_round(state: State, history: History) -> State:
             # 800–870 °C in continuous service) or nickel superalloys are
             # chosen with comfortable margin.
             break
+        elif not is_heating and result.t < cooling_target_t:
+            break
 
         # Do the transition
         n_new = ReactionQuantity(
-            co2=n.co2 - reaction_step,
-            h2=n.h2 - 4 * reaction_step,
-            ch4=n.ch4 + reaction_step,
-            h2o=n.h2o + 2 * reaction_step,
-            units=n.units,
+            co2=result.n.co2 - reaction_step,
+            h2=result.n.h2 - 4 * reaction_step,
+            ch4=result.n.ch4 + reaction_step,
+            h2o=result.n.h2o + 2 * reaction_step,
+            units=result.n.units,
         )
         heat_change = -delta_h * reaction_step
         # Using pre-transition molar quantities; shouldn't matter much
         # thermal_mass_mixture units: (mol) * (J/(K mol)) = J/K
         thermal_mass_mixture = (
-            n.co2 * co2_cp + n.h2 * h2_cp + n.ch4 * ch4_cp + n.h2o * h2o_cp
+            result.n.co2 * co2_cp
+            + result.n.h2 * h2_cp
+            + result.n.ch4 * ch4_cp
+            + result.n.h2o * h2o_cp
         )
         # t_change units: J / (J/K) = K
         t_change = heat_change / thermal_mass_mixture
         # print(f"{heat_change=:.2f} {t_change=:.2f}")
-        t_new = t + t_change
+        # TOTALLY ARBITRARY GUESS: A cooling system in the midst of the
+        # catalyst that counteracts about half of the heating. This doesn't
+        # seem too ridiculous, honestly, given that (a) we need to account for
+        # "pipeline-grade outputs" somehow, and (b) the reactor seems quite
+        # compact, meaning that it shouldn't be too hard to pipe coolant all
+        # over.
+        if is_heating:
+            t_change *= 0.3
+            t_new = result.t + t_change
+        else:
+            # TOTALLY ARBITRARY GUESS: assume that cooling happens about twice
+            # as quickly than heating.
 
-        t = t_new
-        n = n_new
+            t_new = result.t - t_change * 2
 
-    return State(
-        n=n,
-        t=t,
-        volume=volume,
-    )
+        result.t = t_new
+        if not skip_reaction:
+            result.n = n_new
+
+    return result
 
 
 def do_simulation(t_init: float, co2_pp_init: float, h2_pp_init: float):
@@ -181,7 +213,7 @@ def do_simulation(t_init: float, co2_pp_init: float, h2_pp_init: float):
     pp = calculate_pp(conditions_init.n, conditions_init.volume, conditions_init.t)
     print(f"Starting pressure: {pp.co2 + pp.h2 + pp.ch4 + pp.h2o} Pa")
     history = History(co2=[], h2=[], ch4=[], h2o=[], t=[], k=[], q=[], pressure=[])
-    state = simulate_one_round(conditions_init, history)
+    state = simulate_one_round(conditions_init, history, is_heating=True)
 
     print(f"{state.n=}")
     print(f"{state.t=}")
@@ -198,23 +230,31 @@ def do_simulation(t_init: float, co2_pp_init: float, h2_pp_init: float):
     a = 8.07131
     b = 1730.63
     c = 233.426
-    target_cooling_t_c = (
+    cooling_target_t_c = (
         b / (a - math.log10(pressure_mm_hg * wet_ratio_out / (1 + wet_ratio_out))) - c
     )
-    target_cooling_t = target_cooling_t_c + 273.15
-    print(f"{target_cooling_t_c=}")
+    cooling_target_t = cooling_target_t_c + 273.15
+    print(f"{cooling_target_t_c=}")
 
-    state.t = target_cooling_t
-    state.n.h2o = state.n.h2o * (
-        1 - desired_water_removal_fraction
-    )  # The line in question
+    state = simulate_one_round(
+        state, history, is_heating=False, cooling_target_t=cooling_target_t
+    )
+    # Assume the water drops out all at once, for ease of calculation.
+    # TODO: I think this is actually a big deal if we cool it more aggressively
+    state.n.h2o = state.n.h2o * (1 - desired_water_removal_fraction)
+    print(f"{state.n=}")
+    print(f"{state.t=}")
 
     # Mixture is reheated to proceed quickly again.
     state.t = 673
 
-    final_state = simulate_one_round(state, history)
+    final_state = simulate_one_round(state, history, is_heating=True)
 
     print(f"{final_state.n.ch4=}")
+    dry_gas_purity = final_state.n.ch4 / (
+        final_state.n.ch4 + final_state.n.h2 + final_state.n.co2
+    )
+    print(f"{dry_gas_purity=}")
 
     fig, ((ax1, ax2_k), (ax3, ax4)) = plt.subplots(2, 2, layout="constrained")
     ax1.plot(history.ch4, color="C0", label="CH4")
