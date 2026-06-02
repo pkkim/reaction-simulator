@@ -23,7 +23,8 @@ class ReactionQuantity:
 class State:
     n: ReactionQuantity
     t: float
-    volume: float
+    pressure: float
+    # volume: float
 
 
 @dataclass
@@ -51,13 +52,16 @@ def calculate_q(co2_pp: float, h2_pp: float, ch4_pp, h2o_pp) -> float:
     )
 
 
-def calculate_pp(n: ReactionQuantity, volume: float, t: float) -> ReactionQuantity:
+def calculate_pp_constant_pressure(
+    n: ReactionQuantity, total_pressure_pa: float
+) -> ReactionQuantity:
     assert n.units == "mol"
+    total_mol = n.co2 + n.h2 + n.ch4 + n.h2o
     return ReactionQuantity(
-        co2=n.co2 * R * t / volume,
-        h2=n.h2 * R * t / volume,
-        ch4=n.ch4 * R * t / volume,
-        h2o=n.h2o * R * t / volume,
+        co2=total_pressure_pa * (n.co2 / total_mol),
+        h2=total_pressure_pa * (n.h2 / total_mol),
+        ch4=total_pressure_pa * (n.ch4 / total_mol),
+        h2o=total_pressure_pa * (n.h2o / total_mol),
         units="Pa",
     )
 
@@ -74,13 +78,12 @@ def init_conditions(
     co2_n_init = n_total * co2_molar_fraction_init
     h2_n_init = n_total * h2_molar_fraction_init
     # PV=nRT so V=(1 mol * R * t_init) / (init_co2_pp + init_h2_pp).
-    volume = (n_total * R * t_init) / (co2_pp_init + h2_pp_init)  # in m3
     assert_nearly(co2_n_init + h2_n_init, n_total)
 
     return State(
         n=ReactionQuantity(co2=co2_n_init, h2=h2_n_init, ch4=0, h2o=0, units="mol"),
         t=t_init,
-        volume=volume,
+        pressure=co2_pp_init + h2_pp_init,
     )
 
 
@@ -107,12 +110,10 @@ def simulate_one_round(
         29.44  # https://webbook.nist.gov/cgi/cbook.cgi?ID=C1333740&Type=JANAFG&Plot=on
     )
 
-    volume = state.volume
-
     result = State(
         n=replace(state.n),
         t=state.t,
-        volume=volume,
+        pressure=state.pressure,
     )
     i = 0
     while True:
@@ -124,7 +125,8 @@ def simulate_one_round(
         history.h2o.append(result.n.h2o)
         k = calculate_k(k_std, delta_h, result.t, t_standard)
         history.k.append(math.log10(k))
-        pp = calculate_pp(result.n, result.volume, result.t)
+
+        pp = calculate_pp_constant_pressure(result.n, result.pressure)
         assert pp.units == "Pa"
         q = calculate_q(pp.co2, pp.h2, pp.ch4, pp.h2o)
         history.q.append(math.log10(q) if q > 0 else None)
@@ -181,7 +183,7 @@ def simulate_one_round(
         # compact, meaning that it shouldn't be too hard to pipe coolant all
         # over.
         if is_heating:
-            t_change *= 0.3
+            t_change *= 0.5
             t_new = result.t + t_change
         else:
             # TOTALLY ARBITRARY GUESS: assume that cooling happens about twice
@@ -210,14 +212,14 @@ def do_simulation(t_init: float, co2_pp_init: float, h2_pp_init: float):
     # Let's assume initial n_total as 1 mol.
     conditions_init = init_conditions(t_init, co2_pp_init, h2_pp_init, 1)
 
-    pp = calculate_pp(conditions_init.n, conditions_init.volume, conditions_init.t)
+    pp = calculate_pp_constant_pressure(conditions_init.n, conditions_init.pressure)
     print(f"Starting pressure: {pp.co2 + pp.h2 + pp.ch4 + pp.h2o} Pa")
     history = History(co2=[], h2=[], ch4=[], h2o=[], t=[], k=[], q=[], pressure=[])
     state = simulate_one_round(conditions_init, history, is_heating=True)
 
     print(f"{state.n=}")
     print(f"{state.t=}")
-    pp = calculate_pp(state.n, state.volume, state.t)
+    pp = calculate_pp_constant_pressure(state.n, state.pressure)
     print(f"Total pressure: {pp.co2 + pp.h2 + pp.ch4 + pp.h2o} Pa")
 
     wet_ratio_in = state.n.h2o / (state.n.ch4 + state.n.h2 + state.n.co2)
