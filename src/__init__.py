@@ -66,6 +66,12 @@ def calculate_pp_constant_pressure(
     )
 
 
+def calculate_latent_heat_condensation(t: float) -> float:
+    # J/mol
+    t_c = t - 273.15
+    return (45.0 - 0.043 * t_c) * 1000
+
+
 def assert_nearly(a, b):
     assert 0.009 < a / b < 1.001
 
@@ -85,6 +91,17 @@ def init_conditions(
         t=t_init,
         pressure=co2_pp_init + h2_pp_init,
     )
+
+
+def calculate_saturation_pressure(t: float) -> float:
+    # parameters for mmHg, need to convert to Pa at the end
+    a = 8.07131
+    b = 1730.63
+    c = 233.426
+    t_celsius = t - 273.15
+
+    result_mm_hg = 10 ** (a - (b / (c + t_celsius)))
+    return result_mm_hg * 133.322
 
 
 def simulate_one_round(
@@ -155,15 +172,21 @@ def simulate_one_round(
             break
         elif not is_heating and result.t < cooling_target_t:
             break
+        elif result.t < 500:
+            # Reaction proceeds extremely slowly below 500 K.
+            skip_reaction = True
 
         # Do the transition
-        n_new = ReactionQuantity(
-            co2=result.n.co2 - reaction_step,
-            h2=result.n.h2 - 4 * reaction_step,
-            ch4=result.n.ch4 + reaction_step,
-            h2o=result.n.h2o + 2 * reaction_step,
-            units=result.n.units,
-        )
+        n_new = replace(result.n)
+        if not skip_reaction:
+            n_new.co2 -= reaction_step
+            n_new.h2 -= 4 * reaction_step
+            n_new.ch4 += reaction_step
+            n_new.h2o += 2 * reaction_step
+
+            if n_new.co2 < 0 or n_new.h2 < 0:
+                break
+
         heat_change = -delta_h * reaction_step
         # Using pre-transition molar quantities; shouldn't matter much
         # thermal_mass_mixture units: (mol) * (J/(K mol)) = J/K
@@ -187,13 +210,34 @@ def simulate_one_round(
             t_new = result.t + t_change
         else:
             # TOTALLY ARBITRARY GUESS: assume that cooling happens about twice
-            # as quickly than heating.
+            # as quickly as heating.
+            t_new = result.t - t_change * (2 if skip_reaction else 1)
 
-            t_new = result.t - t_change * 2
+        # Condense out water, again using old quantities
+        non_h2o_n = result.n.ch4 + result.n.h2 + result.n.co2
+        saturation_pressure = calculate_saturation_pressure(result.t)
+        h2o_max_n = (
+            non_h2o_n * saturation_pressure / (result.pressure - saturation_pressure)
+        )
+        if saturation_pressure >= result.pressure:
+            # such as at very high temperatures.
+            h2o_max_n = math.inf
+        if h2o_max_n < result.n.h2o:
+            condensed_n = result.n.h2o - h2o_max_n
+            latent_heat_released = condensed_n * calculate_latent_heat_condensation(
+                result.t
+            )
+            n_new.h2o = h2o_max_n
+            thermal_mass_remaining = (
+                n_new.co2 * co2_cp
+                + n_new.h2 * h2_cp
+                + n_new.ch4 * ch4_cp
+                + n_new.h2o * h2o_cp
+            )
+            t_new += latent_heat_released / thermal_mass_remaining
 
         result.t = t_new
-        if not skip_reaction:
-            result.n = n_new
+        result.n = n_new
 
     return result
 
@@ -243,7 +287,6 @@ def do_simulation(t_init: float, co2_pp_init: float, h2_pp_init: float):
     )
     # Assume the water drops out all at once, for ease of calculation.
     # TODO: I think this is actually a big deal if we cool it more aggressively
-    state.n.h2o = state.n.h2o * (1 - desired_water_removal_fraction)
     print(f"{state.n=}")
     print(f"{state.t=}")
 
